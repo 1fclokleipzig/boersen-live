@@ -766,25 +766,164 @@
         };
       }
 
-      function fetchSingleTickerYahoo(symbol) {
-        var url = "https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(symbol) + "?interval=1d&range=2d";
-        return fetch(url)
-          .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-          .then(function (data) {
-            var res = data && data.chart && data.chart.result && data.chart.result[0];
-            if (!res || !res.meta) return null;
-            var meta = res.meta;
-            var price = meta.regularMarketPrice;
-            var prev = meta.chartPreviousClose || meta.previousClose;
-            if (typeof price === "number") {
-              setQuoteEntry(symbol, price, prev, 0);
+      function fetchWithTimeout(url, timeoutMs) {
+        var ms = timeoutMs || 4500;
+        if (typeof AbortController !== "undefined") {
+          var ctrl = new AbortController();
+          var t = setTimeout(function () { ctrl.abort(); }, ms);
+          return fetch(url, { signal: ctrl.signal, cache: "no-store" })
+            .finally(function () { clearTimeout(t); });
+        }
+        return fetch(url, { cache: "no-store" });
+      }
+
+      function buildProxiedUrls(targetUrl) {
+        var enc = encodeURIComponent(targetUrl);
+        return [
+          targetUrl,
+          "https://api.allorigins.win/raw?url=" + enc,
+          "https://api.allorigins.me/raw?url=" + enc,
+          "https://corsproxy.io/?" + enc,
+          "https://thingproxy.freeboard.io/fetch/" + targetUrl
+        ];
+      }
+
+      function parseYahooQuoteJson(json, flashed) {
+        var list = json && json.quoteResponse && json.quoteResponse.result;
+        if (!list || !list.length) return 0;
+        var updated = 0;
+        for (var k = 0; k < list.length; k++) {
+          var item = list[k];
+          if (item && item.symbol && typeof item.regularMarketPrice === "number") {
+            var prevC = item.regularMarketPreviousClose;
+            if (typeof prevC !== "number" && typeof item.regularMarketChangePercent === "number") {
+              prevC = item.regularMarketPrice / (1 + item.regularMarketChangePercent / 100);
             }
-          });
+            setQuoteEntry(item.symbol, item.regularMarketPrice, prevC, item.regularMarketChangePercent);
+            if (flashed && quoteStore[item.symbol] && quoteStore[item.symbol].lastDir) {
+              flashed[item.symbol] = quoteStore[item.symbol].lastDir;
+            }
+            updated++;
+          }
+        }
+        return updated;
+      }
+
+      function parseYahooChartJson(symbol, data, flashed) {
+        var res = data && data.chart && data.chart.result && data.chart.result[0];
+        if (!res || !res.meta) return false;
+        var meta = res.meta;
+        var price = meta.regularMarketPrice;
+        var prev = meta.chartPreviousClose || meta.previousClose;
+        if (typeof price === "number") {
+          setQuoteEntry(symbol, price, prev, 0);
+          if (flashed && quoteStore[symbol] && quoteStore[symbol].lastDir) {
+            flashed[symbol] = quoteStore[symbol].lastDir;
+          }
+          return true;
+        }
+        return false;
+      }
+
+      function tryBatchYahooOverProxies(tickers, flashed) {
+        var hosts = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"];
+        var candidates = [];
+        for (var h = 0; h < hosts.length; h++) {
+          var batchUrl = hosts[h] + "/v7/finance/quote?symbols=" + encodeURIComponent(tickers.join(","));
+          var pUrls = buildProxiedUrls(batchUrl);
+          for (var p = 0; p < pUrls.length; p++) {
+            candidates.push(pUrls[p]);
+          }
+        }
+
+        function nextCandidate(idx) {
+          if (idx >= candidates.length) return Promise.resolve(0);
+          return fetchWithTimeout(candidates[idx], 4000)
+            .then(function (resp) {
+              if (!resp || !resp.ok) throw new Error("HTTP " + (resp ? resp.status : 0));
+              return resp.json();
+            })
+            .then(function (json) {
+              var n = parseYahooQuoteJson(json, flashed);
+              if (n > 0) return n;
+              return nextCandidate(idx + 1);
+            })
+            .catch(function () {
+              return nextCandidate(idx + 1);
+            });
+        }
+
+        return nextCandidate(0);
+      }
+
+      function tryStooqSingle(symbol, flashed) {
+        // Stooq-Mapping für gängige Indizes/Rohstoffe (z. B. ^GDAXI -> ^dax, ^GSPC -> ^spx, ^N225 -> ^nkx, ^FTSE -> ^ukx, GC=F -> gc.f, BZ=F -> cb.f)
+        var map = {
+          "^GDAXI": "^dax",
+          "^MDAXI": "^mdax",
+          "^FTSE": "^ukx",
+          "^STOXX50E": "^sx5e",
+          "^GSPC": "^spx",
+          "^N225": "^nkx",
+          "^HSI": "^hsi",
+          "000001.SS": "^shc",
+          "^AXJO": "^asx",
+          "ES=F": "es.f",
+          "GC=F": "gc.f",
+          "BZ=F": "cb.f"
+        };
+        var stooqSym = map[symbol];
+        if (!stooqSym) return Promise.resolve(false);
+        var stooqUrl = "https://stooq.com/q/l/?s=" + encodeURIComponent(stooqSym) + "&f=sd2t2ohlcvn&h&e=csv";
+        var urls = buildProxiedUrls(stooqUrl);
+
+        function tryUrl(i) {
+          if (i >= urls.length) return Promise.resolve(false);
+          return fetchWithTimeout(urls[i], 3500)
+            .then(function (r) { if (!r || !r.ok) throw new Error("HTTP"); return r.text(); })
+            .then(function (csv) {
+              var lines = csv.trim().split(/\r?\n/);
+              if (lines.length < 2) return false;
+              var cols = lines[1].split(",");
+              // Format: Symbol,Date,Time,Open,High,Low,Close,Volume,Name
+              var openP = parseFloat(cols[3]);
+              var closeP = parseFloat(cols[6]);
+              if (isNaN(closeP) || closeP <= 0 || cols[6] === "N/D") return false;
+              var prevRef = (!isNaN(openP) && openP > 0) ? openP : closeP;
+              setQuoteEntry(symbol, closeP, prevRef, ((closeP - prevRef) / prevRef) * 100);
+              if (flashed && quoteStore[symbol] && quoteStore[symbol].lastDir) {
+                flashed[symbol] = quoteStore[symbol].lastDir;
+              }
+              return true;
+            })
+            .catch(function () { return tryUrl(i + 1); });
+        }
+        return tryUrl(0);
+      }
+
+      function fetchSingleTickerFallback(symbol, flashed) {
+        var chartUrls = buildProxiedUrls(
+          "https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(symbol) + "?interval=1d&range=2d"
+        ).concat(buildProxiedUrls(
+          "https://query2.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(symbol) + "?interval=1d&range=2d"
+        ));
+
+        function tryChart(i) {
+          if (i >= chartUrls.length) return tryStooqSingle(symbol, flashed);
+          return fetchWithTimeout(chartUrls[i], 3500)
+            .then(function (r) { if (!r || !r.ok) throw new Error("HTTP"); return r.json(); })
+            .then(function (data) {
+              if (parseYahooChartJson(symbol, data, flashed)) return true;
+              return tryChart(i + 1);
+            })
+            .catch(function () { return tryChart(i + 1); });
+        }
+        return tryChart(0);
       }
 
       function fetchQuotes(manual) {
         if (manual) {
-          lastQuoteFetchText = "Sync mit Börsendaten...";
+          lastQuoteFetchText = "Sync über Multi-Quelle läuft...";
           updateQuoteStatusLabel();
         }
         var tickers = [];
@@ -792,47 +931,29 @@
           if (ALL_MARKETS[i].ticker) tickers.push(ALL_MARKETS[i].ticker);
         }
 
-        var yahooQuoteUrl = "https://query1.finance.yahoo.com/v7/finance/quote?symbols=" + encodeURIComponent(tickers.join(","));
-        var proxyUrl = "https://api.allorigins.win/raw?url=" + encodeURIComponent(yahooQuoteUrl);
-
-        fetch(proxyUrl)
-          .then(function (resp) {
-            if (!resp.ok) throw new Error("Proxy HTTP " + resp.status);
-            return resp.json();
-          })
-          .then(function (json) {
-            var list = json && json.quoteResponse && json.quoteResponse.result;
-            if (!list || !list.length) throw new Error("Keine Kursdaten");
-            var flashed = {};
-            for (var k = 0; k < list.length; k++) {
-              var item = list[k];
-              if (item && item.symbol && typeof item.regularMarketPrice === "number") {
-                var prevC = item.regularMarketPreviousClose;
-                if (typeof prevC !== "number" && typeof item.regularMarketChangePercent === "number") {
-                  prevC = item.regularMarketPrice / (1 + item.regularMarketChangePercent / 100);
-                }
-                setQuoteEntry(item.symbol, item.regularMarketPrice, prevC, item.regularMarketChangePercent);
-                if (quoteStore[item.symbol] && quoteStore[item.symbol].lastDir) {
-                  flashed[item.symbol] = quoteStore[item.symbol].lastDir;
-                }
-              }
-            }
+        var flashed = {};
+        tryBatchYahooOverProxies(tickers, flashed).then(function (batchCount) {
+          if (batchCount >= Math.max(4, Math.floor(tickers.length / 2))) {
             var nowStr = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-            lastQuoteFetchText = "1s-Kursanzeige · Sync " + nowStr;
+            lastQuoteFetchText = "1s-Kursanzeige (" + batchCount + "/" + tickers.length + ") · Sync " + nowStr;
             applyQuotesToDom(flashed);
-          })
-          .catch(function () {
-            Promise.allSettled(tickers.map(fetchSingleTickerYahoo)).then(function () {
-              var count = Object.keys(quoteStore).length;
-              var nowStr = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-              if (count > 0) {
-                lastQuoteFetchText = "1s-Kursanzeige (" + count + "/" + tickers.length + ") · Sync " + nowStr;
-              } else {
-                lastQuoteFetchText = "Keine API-Verbindung (nur Uhr & Handelszeiten aktiv)";
-              }
-              applyQuotesToDom({});
-            });
+            return;
+          }
+
+          // Fallback pro Ticker über Chart-Endpoints, Proxies und Stooq
+          Promise.allSettled(tickers.map(function (sym) {
+            return fetchSingleTickerFallback(sym, flashed);
+          })).then(function () {
+            var count = Object.keys(quoteStore).length;
+            var nowStr2 = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+            if (count > 0) {
+              lastQuoteFetchText = "1s-Kursanzeige (Fallback " + count + "/" + tickers.length + ") · Sync " + nowStr2;
+            } else {
+              lastQuoteFetchText = "Keine API-Verbindung (alle Quellen/Proxies blockiert)";
+            }
+            applyQuotesToDom(flashed);
           });
+        });
       }
 
       function restartApiTimer() {
